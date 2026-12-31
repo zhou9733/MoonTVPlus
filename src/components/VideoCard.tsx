@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any,react-hooks/exhaustive-deps,@typescript-eslint/no-empty-function */
 
 import {
+  Ban,
   Cloud,
   ExternalLink,
   Heart,
@@ -36,8 +37,11 @@ import {
   saveFavorite,
   subscribeToDataUpdates,
 } from '@/lib/db.client';
-import { getBangumiSubjectUrl } from '@/lib/bangumi.client';
+import { useBangumiSubjectUrl } from '@/lib/bangumi.client';
 import { isNetdiskSource } from '@/lib/netdisk/source';
+import { isDuanjuVerticalDisabled } from '@/lib/duanju.client';
+import { appendSpecialSourceParam } from '@/lib/special-source.client';
+import { isTVBoxBridgeSource } from '@/lib/tvbox-bridge.shared';
 import {
   base58Decode,
   clearBangumiImageFallbackCacheIfFailed,
@@ -48,6 +52,7 @@ import {
   tryApplyBangumiImageFallback,
   tryApplyDoubanImageFallback,
 } from '@/lib/utils';
+import { useProcessedImageUrl } from '@/hooks/useBangumiMirror';
 import { useLongPress } from '@/hooks/useLongPress';
 
 import AIChatPanel from '@/components/AIChatPanel';
@@ -57,6 +62,7 @@ import { ImagePlaceholder } from '@/components/ImagePlaceholder';
 import ImageViewer from '@/components/ImageViewer';
 import MobileActionSheet from '@/components/MobileActionSheet';
 import TrailerPickerDialog from '@/components/TrailerPickerDialog';
+import { useWatchRoomContextSafe } from '@/components/WatchRoomProvider';
 import type { TMDBVideoItem } from '@/lib/tmdb.client';
 
 export interface VideoCardProps {
@@ -64,7 +70,9 @@ export interface VideoCardProps {
   source?: string;
   title?: string;
   query?: string;
+  resolveScheduleTitle?: boolean;
   poster?: string;
+  posterCaption?: string;
   episodes?: number;
   source_name?: string;
   source_names?: string[];
@@ -78,6 +86,8 @@ export interface VideoCardProps {
     | 'tmdb'
     | 'source-search';
   currentEpisode?: number;
+  /** 继续观看时沿用记录中的 TVBox 线路。 */
+  line?: string;
   douban_id?: number;
   tmdb_id?: number;
   onDelete?: () => void;
@@ -90,6 +100,7 @@ export interface VideoCardProps {
   typeName?: string;
   isAggregate?: boolean;
   origin?: 'vod' | 'live';
+  isInvalid?: boolean; // 收藏因源站复用 ID 而失效
   releaseDate?: string; // 上映日期，格式：YYYY-MM-DD
   isUpcoming?: boolean; // 是否为即将上映
   seasonNumber?: number; // 季度编号
@@ -118,7 +129,9 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       id,
       title = '',
       query = '',
+      resolveScheduleTitle = false,
       poster = '',
+      posterCaption,
       episodes,
       source,
       source_name,
@@ -127,6 +140,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       year,
       from,
       currentEpisode,
+      line,
       douban_id,
       tmdb_id,
       onDelete,
@@ -137,6 +151,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       typeName,
       isAggregate = false,
       origin = 'vod',
+      isInvalid = false,
       releaseDate,
       isUpcoming = false,
       seasonNumber,
@@ -151,6 +166,10 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
     ref
   ) {
     const router = useRouter();
+    const isInvalidFavorite = from === 'favorite' && isInvalid;
+    const watchRoomContext = useWatchRoomContextSafe();
+    // 观影室状态下短剧不走竖屏沉浸播放页（/duanju/play 不支持房间同步）
+    const isInWatchRoom = Boolean(watchRoomContext?.currentRoom);
     const [showAnimeSubscribe, setShowAnimeSubscribe] = useState(false);
     const [animeSubscribeToast, setAnimeSubscribeToast] = useState('');
     const isAdminUser = useMemo(() => {
@@ -174,15 +193,9 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       </svg>
     `)}`;
     }, []);
-    const processedPoster = useMemo(
-      () =>
-        actualPoster
-          ? processImageUrl(actualPoster)
-          : isNetdiskSource(source)
-          ? netdiskPosterPlaceholder
-          : '',
-      [actualPoster, source, netdiskPosterPlaceholder]
-    );
+    const processedPoster =
+      useProcessedImageUrl(actualPoster, resolvedIsAnime) ||
+      (!actualPoster && isNetdiskSource(source) ? netdiskPosterPlaceholder : '');
     const [favorited, setFavorited] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
     const [showMobileActions, setShowMobileActions] = useState(false);
@@ -266,7 +279,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
 
       let cancelled = false;
       void (async () => {
-        const reachable = await ensureBangumiImagePrimaryProbed();
+        const reachable = await ensureBangumiImagePrimaryProbed(actualPoster);
         if (cancelled || reachable) return;
         const bangumiFallbackPoster = getBangumiImageFallbackUrl(actualPoster);
         if (bangumiFallbackPoster) {
@@ -291,6 +304,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
     const actualEpisodes = dynamicEpisodes;
     const actualYear = year;
     const actualQuery = query || '';
+    const scheduleTitleParam = resolveScheduleTitle ? '&scheduleTitle=1' : '';
     const actualSearchType = type;
     const isDirectPlaySource = actualSource === 'directplay';
     const directLinkUrl = useMemo(() => {
@@ -349,7 +363,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         try {
           // 确定当前收藏状态
           const currentFavorited =
-            from === 'search' ? searchFavorited : favorited;
+            from === 'search' ? searchFavorited : isInvalidFavorite || favorited;
 
           if (currentFavorited) {
             // 如果已收藏，删除收藏
@@ -390,6 +404,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         actualEpisodes,
         favorited,
         searchFavorited,
+        isInvalidFavorite,
       ]
     );
 
@@ -408,7 +423,12 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       [from, actualSource, actualId, onDelete]
     );
 
+    const savedLineParam = from === 'playrecord' && actualSource?.startsWith('tvbox:') && line
+      ? `&line=${encodeURIComponent(line)}`
+      : '';
     const handleClick = useCallback(() => {
+      if (isInvalidFavorite) return;
+
       // 即将上映的电影：单击显示上映倒计时提示，不跳转
       if (isUpcoming) {
         setShowUpcomingInfo(true);
@@ -437,13 +457,17 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         const isCurrentlyOnPlayPage =
           typeof window !== 'undefined' && window.location.pathname === '/play';
 
-        let url = `/play?title=${encodeURIComponent(actualTitle.trim())}${
-          actualYear ? `&year=${actualYear}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}${
-          isAggregate ? '&prefer=true' : ''
-        }${
-          actualQuery ? `&stitle=${encodeURIComponent(actualQuery.trim())}` : ''
-        }`;
+        let url = appendSpecialSourceParam(
+          `/play?title=${encodeURIComponent(actualTitle.trim())}${
+            actualYear ? `&year=${actualYear}` : ''
+          }${actualSearchType ? `&stype=${actualSearchType}` : ''}${
+            isAggregate ? '&prefer=true' : ''
+          }${
+            actualQuery
+              ? `&stitle=${encodeURIComponent(actualQuery.trim())}`
+              : ''
+          }${scheduleTitleParam}`
+        );
 
         if (isCurrentlyOnPlayPage) {
           // 在 play 页面内，添加 _reload 参数强制刷新
@@ -454,17 +478,26 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
           router.push(url);
         }
       } else if (actualSource && actualId) {
-        // 检测当前是否在 play 页面
+        // 短剧走竖屏沉浸播放页，其余走普通播放页（本地设置可禁用竖屏模式；观影室内也禁用）
+        const playPath =
+          isDuanju && !isDuanjuVerticalDisabled() && !isInWatchRoom
+            ? '/duanju/play'
+            : '/play';
+        // 检测当前是否已在目标播放页面
         const isCurrentlyOnPlayPage =
-          typeof window !== 'undefined' && window.location.pathname === '/play';
+          typeof window !== 'undefined' && window.location.pathname === playPath;
 
-        let url = `/play?source=${actualSource}&id=${actualId}&title=${encodeURIComponent(
-          actualTitle
-        )}${actualYear ? `&year=${actualYear}` : ''}${
-          isAggregate ? '&prefer=true' : ''
-        }${
-          actualQuery ? `&stitle=${encodeURIComponent(actualQuery.trim())}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}${isDuanju ? '&duanju=1' : ''}`;
+        let url = appendSpecialSourceParam(
+          `${playPath}?source=${actualSource}&id=${actualId}&title=${encodeURIComponent(
+            actualTitle
+          )}${actualYear ? `&year=${actualYear}` : ''}${
+            isAggregate ? '&prefer=true' : ''
+          }${
+            actualQuery
+              ? `&stitle=${encodeURIComponent(actualQuery.trim())}`
+              : ''
+          }${actualSearchType ? `&stype=${actualSearchType}` : ''}${savedLineParam}`
+        );
 
         if (isCurrentlyOnPlayPage) {
           // 在 play 页面内，添加 _reload 参数强制刷新
@@ -476,6 +509,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         }
       }
     }, [
+      isInvalidFavorite,
       isUpcoming,
       origin,
       from,
@@ -487,12 +521,17 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       isAggregate,
       actualQuery,
       actualSearchType,
+      scheduleTitleParam,
       onBeforeNavigate,
       isDuanju,
+      isInWatchRoom,
+      savedLineParam,
     ]);
 
     // 新标签页播放处理函数
     const handlePlayInNewTab = useCallback(() => {
+      if (isInvalidFavorite) return;
+
       // 即将上映的电影不跳转
       if (isUpcoming) {
         return;
@@ -512,25 +551,38 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         from === 'tmdb' ||
         (isAggregate && !actualSource && !actualId)
       ) {
-        const url = `/play?title=${encodeURIComponent(actualTitle.trim())}${
-          actualYear ? `&year=${actualYear}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}${
-          isAggregate ? '&prefer=true' : ''
-        }${
-          actualQuery ? `&stitle=${encodeURIComponent(actualQuery.trim())}` : ''
-        }`;
+        const url = appendSpecialSourceParam(
+          `/play?title=${encodeURIComponent(actualTitle.trim())}${
+            actualYear ? `&year=${actualYear}` : ''
+          }${actualSearchType ? `&stype=${actualSearchType}` : ''}${
+            isAggregate ? '&prefer=true' : ''
+          }${
+            actualQuery
+              ? `&stitle=${encodeURIComponent(actualQuery.trim())}`
+              : ''
+          }${scheduleTitleParam}`
+        );
         window.open(url, '_blank');
       } else if (actualSource && actualId) {
-        const url = `/play?source=${actualSource}&id=${actualId}&title=${encodeURIComponent(
-          actualTitle
-        )}${actualYear ? `&year=${actualYear}` : ''}${
-          isAggregate ? '&prefer=true' : ''
-        }${
-          actualQuery ? `&stitle=${encodeURIComponent(actualQuery.trim())}` : ''
-        }${actualSearchType ? `&stype=${actualSearchType}` : ''}${isDuanju ? '&duanju=1' : ''}`;
+        const url = appendSpecialSourceParam(
+          `${
+            isDuanju && !isDuanjuVerticalDisabled() && !isInWatchRoom
+              ? '/duanju/play'
+              : '/play'
+          }?source=${actualSource}&id=${actualId}&title=${encodeURIComponent(
+            actualTitle
+          )}${actualYear ? `&year=${actualYear}` : ''}${
+            isAggregate ? '&prefer=true' : ''
+          }${
+            actualQuery
+              ? `&stitle=${encodeURIComponent(actualQuery.trim())}`
+              : ''
+          }${actualSearchType ? `&stype=${actualSearchType}` : ''}${savedLineParam}`
+        );
         window.open(url, '_blank');
       }
     }, [
+      isInvalidFavorite,
       isUpcoming,
       origin,
       from,
@@ -541,8 +593,11 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       isAggregate,
       actualQuery,
       actualSearchType,
+      scheduleTitleParam,
       onBeforeNavigate,
       isDuanju,
+      isInWatchRoom,
+      savedLineParam,
     ]);
 
     // 检查搜索结果的收藏状态
@@ -690,6 +745,17 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       return configs[from] || configs.search;
     }, [from, isAggregate, douban_id, rate, isUpcoming]);
 
+    const bangumiSubjectUrl = useBangumiSubjectUrl(
+      config.showDoubanLink && isBangumi
+        ? actualDoubanId || undefined
+        : undefined
+    );
+    const externalSubjectUrl = actualDoubanId
+      ? isBangumi
+        ? bangumiSubjectUrl
+        : `https://movie.douban.com/subject/${actualDoubanId}`
+      : undefined;
+
     const upcomingReleaseText = useMemo(() => {
       if (!isUpcoming || daysUntilRelease === null) return undefined;
       if (daysUntilRelease > 0) return `${daysUntilRelease}天后上映`;
@@ -741,7 +807,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       const actions = [];
 
       // 播放操作
-      if (config.showPlayButton) {
+      if (config.showPlayButton && !isInvalidFavorite) {
         actions.push({
           id: 'play',
           label: origin === 'live' ? '观看直播' : '播放',
@@ -771,7 +837,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         actualId
       ) {
         const currentFavorited =
-          from === 'search' ? searchFavorited : favorited;
+          from === 'search' ? searchFavorited : isInvalidFavorite || favorited;
 
         if (from === 'search') {
           // 搜索结果：根据加载状态显示不同的选项
@@ -853,16 +919,13 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       }
 
       // 豆瓣链接操作
-      if (config.showDoubanLink && actualDoubanId && actualDoubanId !== 0) {
+      if (config.showDoubanLink && externalSubjectUrl) {
         actions.push({
           id: 'douban',
           label: isBangumi ? 'Bangumi 详情' : '豆瓣详情',
           icon: <Link size={20} />,
           onClick: () => {
-            const url = isBangumi
-              ? getBangumiSubjectUrl(actualDoubanId.toString())
-              : `https://movie.douban.com/subject/${actualDoubanId.toString()}`;
-            window.open(url, '_blank', 'noopener,noreferrer');
+            window.open(externalSubjectUrl, '_blank', 'noopener,noreferrer');
           },
           color: 'default' as const,
         });
@@ -934,8 +997,11 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         });
       }
 
-      return actions;
+      return isInvalidFavorite
+        ? actions.filter((action) => action.id === 'favorite')
+        : actions;
     }, [
+      isInvalidFavorite,
       config,
       from,
       actualSource,
@@ -943,6 +1009,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
       favorited,
       searchFavorited,
       actualDoubanId,
+      externalSubjectUrl,
       isBangumi,
       isAggregate,
       dynamicSourceNames,
@@ -964,9 +1031,12 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
     return (
       <>
         <div
-          className={`group relative w-full rounded-lg bg-transparent transition-all duration-300 ease-in-out hover:scale-[1.05] hover:z-[500] ${
-            isUpcoming ? 'cursor-default' : 'cursor-pointer'
+          className={`group relative w-full rounded-lg bg-transparent transition-all duration-300 ease-in-out ${
+            isInvalidFavorite
+              ? 'cursor-not-allowed'
+              : `hover:scale-[1.05] hover:z-[500] ${isUpcoming ? 'cursor-default' : 'cursor-pointer'}`
           } ${showUpcomingInfo ? 'scale-[1.05] z-[500]' : ''}`}
+          aria-disabled={isInvalidFavorite || undefined}
           onClick={handleClick}
           {...longPressProps}
           style={
@@ -1051,7 +1121,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                 <div className='absolute inset-0 flex flex-col items-center justify-center bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400'>
                   <Cloud className='w-10 h-10 opacity-80' />
                 </div>
-              ) : (
+              ) : !displayPoster ? null : (
                 <Image
                   src={displayPoster}
                   alt={actualTitle}
@@ -1080,13 +1150,13 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                       return;
                     }
 
-                    const bangumiFallbackPoster =
-                      getBangumiImageFallbackUrl(actualPoster);
                     if (
-                      bangumiFallbackPoster &&
-                      tryApplyBangumiImageFallback(img, actualPoster)
+                      tryApplyBangumiImageFallback(
+                        img,
+                        actualPoster,
+                        setDisplayPoster
+                      )
                     ) {
-                      setDisplayPoster(bangumiFallbackPoster);
                       return;
                     }
 
@@ -1100,9 +1170,15 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                     // 图片加载失败时的重试机制
                     if (!img.dataset.retried) {
                       img.dataset.retried = 'true';
+                      const failedSrc = img.src;
                       setTimeout(() => {
-                        setDisplayPoster(processedPoster);
-                        img.src = processedPoster;
+                        if (!img.isConnected || img.src !== failedSrc) return;
+                        const retryUrl = processImageUrl(
+                          actualPoster,
+                          resolvedIsAnime
+                        );
+                        setDisplayPoster(retryUrl);
+                        img.src = retryUrl;
                       }, 2000);
                     }
                   }}
@@ -1143,8 +1219,17 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
               />
             </div>
 
-            {/* 播放按钮或上映倒计时 */}
-            {isUpcoming && daysUntilRelease !== null ? (
+            {/* 失效状态、播放按钮或上映倒计时 */}
+            {isInvalidFavorite ? (
+              <div className='pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-lg bg-black/60 text-white'>
+                <Ban
+                  className='h-10 w-10 sm:h-12 sm:w-12'
+                  strokeWidth={1.5}
+                  aria-hidden='true'
+                />
+                <span className='text-sm font-medium sm:text-base'>已失效</span>
+              </div>
+            ) : isUpcoming && daysUntilRelease !== null ? (
               <div
                 className={`absolute inset-0 flex items-center justify-center transition-all duration-300 ease-in-out ${
                   showUpcomingInfo
@@ -1252,8 +1337,8 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                     <Heart
                       onClick={handleToggleFavorite}
                       size={20}
-                      className={`transition-all duration-300 ease-out ${
-                        favorited
+                      className={`cursor-pointer transition-all duration-300 ease-out ${
+                        favorited || isInvalidFavorite
                           ? 'fill-red-600 stroke-red-600'
                           : 'fill-transparent stroke-white hover:stroke-red-400'
                       } hover:scale-[1.1]`}
@@ -1501,6 +1586,8 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                         ? 'border-yellow-500'
                         : origin === 'live'
                         ? 'border-red-500'
+                        : isTVBoxBridgeSource(actualSource)
+                        ? 'border-cyan-500'
                         : 'border-white/60'
                     }`}
                     style={
@@ -1528,14 +1615,9 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
 
             {/* 豆瓣链接 */}
             {config.showDoubanLink &&
-              actualDoubanId &&
-              actualDoubanId !== 0 && (
+              externalSubjectUrl && (
                 <a
-                  href={
-                    isBangumi
-                      ? getBangumiSubjectUrl(actualDoubanId.toString())
-                      : `https://movie.douban.com/subject/${actualDoubanId.toString()}`
-                  }
+                  href={externalSubjectUrl}
                   target='_blank'
                   rel='noopener noreferrer'
                   onClick={(e) => e.stopPropagation()}
@@ -1922,6 +2004,8 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                                     actualSource === 'emby' ||
                                     actualSource?.startsWith('emby_')
                                   ? 'border-yellow-500'
+                                  : isTVBoxBridgeSource(actualSource)
+                                  ? 'border-cyan-500'
                                   : 'border-white/60'
                               }`}
                               style={
@@ -2011,6 +2095,11 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                     )}
                 </div>
               </>
+            )}
+            {posterCaption && (
+              <div className='pointer-events-none absolute inset-x-0 bottom-0 rounded-b-lg bg-gradient-to-t from-black/90 to-transparent px-2 pb-1.5 pt-4 text-center text-xs font-medium text-white'>
+                {posterCaption}
+              </div>
             )}
           </div>
 
